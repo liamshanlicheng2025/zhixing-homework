@@ -4,7 +4,9 @@ const timestamp="(CAST(strftime('%s','now') AS INTEGER)*1000+CAST(substr(strftim
 const allowed='doc docx ppt pptx xls xlsx pdf jpg jpeg png webp gif txt csv mp4 mp3 wav webm zip rar 7z odt odp ods'.split(' ');
 const types={pdf:'application/pdf',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',png:'image/png',gif:'image/gif',txt:'text/plain;charset=utf-8',csv:'text/plain;charset=utf-8',mp4:'video/mp4',webm:'video/webm',mp3:'audio/mpeg',wav:'audio/wav'};
 const random=()=>crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','');
-const key=id=>'work/'+id;
+const PART=375000, CAP=2700000000;
+const partDB=(env,slot)=>env['FILES'+slot];
+const initParts='CREATE TABLE IF NOT EXISTS parts(id TEXT NOT NULL, part INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(id,part))';
 const ext=name=>name.split('.').pop().toLowerCase();
 const isID=id=>typeof id==='string'&&/^[0-9a-f]{64}$/.test(id);
 const delay=60*60*1000;
@@ -65,30 +67,47 @@ async function state(env,s){
   const own=e&&e.owner===s.id;
   return {now,job:j,version:e?.version||null,previous:!!e&&!own,receipt:own?{stamp:e.stamp,files:JSON.parse(e.files)}:null};
 }
-async function receive(req,env,s){
+async function receive(m,env,s){
   const {first,run}=sql(env);
-  const size=Number(req.headers.get('Content-Length'));
-  check(req.body&&Number.isInteger(size)&&size>0&&size<=(s.admin?40*MB:STUDENT_MAX),s.admin?'请上传非空文件，单个文件上限 40 MiB。':'请上传非空文件，每次合计上限 10 MB。',413);
+  const size=m.size;
+  check(Number.isInteger(size)&&size>0&&size<=(s.admin?40*MB:STUDENT_MAX),s.admin?'请上传非空文件，单个文件上限 40 MiB。':'请上传非空文件，每次合计上限 10 MB。',413);
   let name;
-  try{name=decodeURIComponent(req.headers.get('X-File-Name')||'').normalize('NFC').trim()}catch{}
+  if(typeof m.name==='string')name=m.name.normalize('NFC').trim();
   check(name&&encoder.encode(name).length<=180&&name.includes('.')&&allowed.includes(ext(name))&&
     !/[\\/:*?"<>|\x00-\x1f\u202a-\u202e\u2066-\u2069]/u.test(name)&&!/^(\.|(?:con|prn|aux|nul|com\d|lpt\d)\.)/i.test(name),'文件名或格式不支持。');
-  const job=s.admin?null:Number(req.headers.get('X-Job'));
+  const job=s.admin?null:m.job;
   if(!s.admin)check(Number.isSafeInteger(job)&&await first('SELECT id FROM jobs WHERE id=? AND closed IS NULL AND start<=? AND end>?',job,Date.now(),Date.now()),'作业已截止或已更新。',409);
-  const id=random(),cap=Number(env.CAPACITY_BYTES||8000000000);
-  const added=await run("INSERT INTO objects(id,owner,name,size,job,status,expiry) SELECT ?,?,?,?,?,'putting',? WHERE (SELECT bytes FROM usage_total WHERE id=1)+?<=? AND (SELECT count(*) FROM objects WHERE owner=? AND status IN ('ready','putting'))<40",
-    id,s.id,name,size,job,Date.now()+delay,size,cap,s.id);
+  const id=random();
+  const added=await run("INSERT INTO objects(id,owner,name,size,job,status,expiry,slot) SELECT ?,?,?,?,?,'putting',?,slot FROM slots WHERE used+?+4096<=337000000 AND (SELECT bytes FROM usage_total WHERE id=1)+?<=? AND (SELECT coalesce(sum(size),0) FROM objects WHERE owner=? AND status IN ('ready','putting'))+?<=? AND (SELECT count(*) FROM objects WHERE owner=? AND status IN ('ready','putting'))<20 ORDER BY used, slot LIMIT 1",
+    id,s.id,name,size,job,Date.now()+delay,size,size,CAP,s.id,size,s.admin?80*MB:STUDENT_MAX,s.id);
   check(added.meta.changes===1,'剩余空间或暂存额度不足，请稍后再试或联系教师。',507);
-  try{
-    const obj=await env.FILES.put(key(id),req.body);
-    check(obj?.size===size,'文件未完整上传。',503);
-    const ready=await run("UPDATE objects SET status='ready' WHERE id=? AND status='putting' AND expiry>?",id,Date.now());
-    check(ready.meta.changes===1,'上传超时，请重新选择文件。',409);
-  }catch(e){
-    await run("UPDATE objects SET status='trash',expiry=0 WHERE id=? AND status='putting'",id);
-    throw e;
+  return {id,partSize:PART};
+}
+async function uploadPart(env,s,m,finish){
+  const {first,run}=sql(env);
+  check(isID(m.id),'无效文件。');
+  const f=await first("SELECT slot,size,status FROM objects WHERE id=? AND owner=? AND status IN ('putting','ready') AND expiry>?",m.id,s.id,Date.now());
+  check(f,'上传已失效，请重试。',409);
+  const db=partDB(env,f.slot),count=Math.ceil(f.size/PART);
+  if(finish){
+    if(f.status==='ready')return {ok:true};
+    const result=await db.prepare('SELECT count(*) n FROM parts WHERE id=?').bind(m.id).first();
+    check(result.n===count,'上传不完整，请重试。',409);
+    const ready=await run("UPDATE objects SET status='ready' WHERE id=? AND status='putting' AND expiry>?",m.id,Date.now());
+    check(ready.meta.changes===1,'上传已过期。',409);
+    return {ok:true};
   }
-  return {id,name,size};
+  check(f.status==='putting'&&Number.isInteger(m.part)&&m.part>=0&&m.part<count,'分片无效。');
+  const bytes=Math.min(PART,f.size-PART*m.part);
+  check(typeof m.data==='string'&&m.data.length===4*Math.ceil(bytes/3)&&! /[^a-zA-Z0-9+/=]/.test(m.data),'分片长度或格式错误。');
+  let len;try{len=atob(m.data).length}catch{}
+  check(len===bytes,'分片校验失败。');
+  await db.prepare('INSERT OR IGNORE INTO parts(id,part,data) VALUES(?,?,?)').bind(m.id,m.part,m.data).run();
+  if(!await first('SELECT 1 FROM objects WHERE id=? AND status<>?',m.id,'trash')){
+    await db.prepare('DELETE FROM parts WHERE id=?').bind(m.id).run();
+    check(false,'上传已撤销。',409);
+  }
+  return {ok:true};
 }
 async function prepare(env,s,ids,job){
   check(Array.isArray(ids)&&ids.length<=20&&ids.every(isID)&&new Set(ids).size===ids.length,'请检查上传文件。');
@@ -150,7 +169,11 @@ async function submit(env,s,m,ctx){
 }
 async function dispose(env,ids){
   if(!ids.length)return;
-  await env.FILES.delete(ids.map(key));
+  const rows=await sql(env).all("SELECT slot,id FROM objects WHERE status='trash' AND id IN (SELECT value FROM json_each(?))",JSON.stringify(ids));
+  for(const slot of new Set(rows.map(r=>r.slot))){
+    const keys=rows.filter(r=>r.slot===slot).map(r=>r.id);
+    await partDB(env,slot).prepare('DELETE FROM parts WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).run();
+  }
   await sql(env).run("DELETE FROM objects WHERE status='trash' AND id IN (SELECT value FROM json_each(?))",JSON.stringify(ids));
 }
 async function cleanup(env){
@@ -158,7 +181,7 @@ async function cleanup(env){
   const t=Date.now();
   await run('DELETE FROM sessions WHERE expires<=?',t);
   await run('DELETE FROM attempts WHERE expires<=?',t);
-  const rows=await all("UPDATE objects SET status='trash',expiry=0 WHERE id IN (SELECT id FROM objects WHERE expiry IS NOT NULL AND expiry<=? ORDER BY expiry LIMIT 500) RETURNING id",t);
+  const rows=await all("UPDATE objects SET status='trash',expiry=0 WHERE id IN (SELECT id FROM objects WHERE expiry IS NOT NULL AND expiry<=? ORDER BY expiry LIMIT 70) RETURNING id",t);
   await dispose(env,rows.map(r=>r.id));
 }
 
@@ -172,7 +195,7 @@ async function archiveAction(route,env,s,m){
     const record=await first('SELECT cleared FROM archives WHERE job=?',job);
     check(record?.cleared,'尚未确认清理。',409);
     // Only rows detached by a committed cleanup or earlier replacement are removable.
-    const rows=await all("SELECT id FROM objects WHERE job=? AND status='trash' LIMIT 400",job);
+    const rows=await all("SELECT id FROM objects WHERE job=? AND status='trash' LIMIT 65",job);
     await dispose(env,rows.map(r=>r.id));
     return first("SELECT count(*) remaining FROM objects WHERE job=? AND status='trash'",job);
   }
@@ -220,34 +243,37 @@ async function archiveAction(route,env,s,m){
 async function file(env,s,m,headers){
   const {first}=sql(env);
   check(isID(m.id),'无效文件。');
-  const f=await first("SELECT id,job,code,name,size FROM objects WHERE id=? AND status='live'",m.id);
+  const f=await first("SELECT id,job,code,name,size,slot FROM objects WHERE id=? AND status='live'",m.id);
   check(f,'文件已被替换或不存在。',404);
   if(!s.admin){
     const j=await first('SELECT id,start FROM jobs WHERE id=? AND closed IS NULL AND start<=? AND end>?',f.job,Date.now(),Date.now());
     check(j&&(!f.code||(codeFor(j,s)===f.code&&await first('SELECT 1 FROM entries WHERE code=? AND owner=?',f.code,s.id))),'无权访问此文件。',403);
   }
   check(!m.preview||!/^(docx?|pptx?|xlsx?|od[pts])$/.test(ext(f.name)),'此格式请下载原件查看。',422);
-  const obj=await env.FILES.get(key(f.id));
-  check(obj,'找不到文件。',404);
-  headers.set('Content-Type',types[ext(f.name)]||'application/octet-stream');
-  headers.set('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(f.name));
-  headers.set('Content-Length',String(obj.size));
-  return new Response(obj.body,{headers});
+  const count=Math.ceil(f.size/PART);
+  check(Number.isInteger(m.part)&&m.part>=0&&m.part<count,'无效分片。');
+  const obj=await partDB(env,f.slot).prepare('SELECT data FROM parts WHERE id=? AND part=?').bind(f.id,m.part).first();
+  check(obj,'文件已更新，请刷新。',404);
+  return {count,size:f.size,type:types[ext(f.name)]||'application/octet-stream',data:obj.data};
 }
 async function dispatch(req,env,ctx,headers){
   const {first,all,run}=sql(env);
   const path=new URL(req.url).pathname;
   if(path==='/api/health'&&req.method==='GET'){
-    check(env.TEACHER_PASSWORD&&env.DB&&env.FILES,'配置尚未完成。',503);
-    check(await first('SELECT id FROM usage_total WHERE id=1'),'数据库未初始化。',503);
-    await env.FILES.head('health-check');
-    return {ok:true};
+    check(env.TEACHER_PASSWORD&&env.DB&&env.SITE_ORIGIN,'配置尚未完成。',503);
+    check((await first('SELECT count(*) n FROM slots')).n===9&&await first('SELECT id FROM usage_total WHERE id=1'),'数据库未初始化。',503);
+    for(let i=1;i<=9;i++){
+      const db=partDB(env,i);
+      check(db,'文件库未连接。',503);
+      if(!await db.prepare("SELECT name FROM sqlite_master WHERE name='parts'").first())await db.prepare(initParts).run();
+    }
+    return {ok:true,cap:CAP};
   }
   check(req.method==='POST'&&req.headers.get('X-Practice')==='1'&&path.startsWith('/api/'),'请求无效。',405);
   const route=path.slice(5);
   let m;
-  if(route!=='upload'){
-    check(Number(req.headers.get('Content-Length')||Infinity)<=64000,'请求过大。',413);
+  {
+    check(Number(req.headers.get('Content-Length')||Infinity)<=(route==='part'?501000:64000),'请求过大。',413);
     try{m=await req.json()}catch{}
     check(m&&typeof m==='object'&&!Array.isArray(m),'请求格式有误。');
   }
@@ -256,10 +282,11 @@ async function dispatch(req,env,ctx,headers){
   const s=auth&&await first('SELECT * FROM sessions WHERE id=? AND expires>?',await hash(auth),Date.now());
   check(s,'会话已失效，请重新进入。',401);
   if(route==='logout'){await run('DELETE FROM sessions WHERE id=?',s.id);return {}}
-  if(route==='upload')return receive(req,env,s);
+  if(route==='begin')return receive(m,env,s);
+  if(route==='part'||route==='finish')return uploadPart(env,s,m,route==='finish');
   if(route==='discard'){
     check(Array.isArray(m.ids)&&m.ids.length<=20&&m.ids.every(isID),'请检查文件。');
-    const discarded=await all("UPDATE objects SET status='trash',expiry=0 WHERE owner=? AND status='ready' AND id IN (SELECT value FROM json_each(?)) RETURNING id",s.id,JSON.stringify(m.ids));
+    const discarded=await all("UPDATE objects SET status='trash',expiry=0 WHERE owner=? AND status IN ('putting','ready') AND id IN (SELECT value FROM json_each(?)) RETURNING id",s.id,JSON.stringify(m.ids));
     ctx.waitUntil(dispose(env,discarded.map(f=>f.id)));return {};
   }
   if(route==='file')return file(env,s,m,headers);
@@ -270,10 +297,10 @@ async function dispatch(req,env,ctx,headers){
   }
   check(s.admin,'仅教师可用。',403);
   if(route==='publish')return publish(env,s,m);
-  if(route==='capacity')return {used:(await first('SELECT bytes FROM usage_total WHERE id=1')).bytes,cap:Number(env.CAPACITY_BYTES||8000000000)};
+  if(route==='capacity')return {used:(await first('SELECT bytes FROM usage_total WHERE id=1')).bytes,cap:CAP};
   if(route==='jobs'){
     const list=await all("SELECT j.*, (SELECT count(*) FROM entries e WHERE e.job=j.id) total, a.verified,a.receipt,a.cleared,a.filename AS savedName,a.file_count AS savedCount,a.bytes AS savedBytes, d.ticket,d.filename AS draftName,d.zip_bytes AS draftBytes,CASE WHEN a.cleared IS NULL THEN 0 ELSE (SELECT count(*) FROM objects o WHERE o.job=j.id AND o.status='trash') END AS remaining FROM jobs j LEFT JOIN archives a ON a.job=j.id LEFT JOIN archive_drafts d ON d.job=j.id ORDER BY j.id DESC");
-    return {jobs:list.map(asJob),now:Date.now(),used:(await first('SELECT bytes FROM usage_total WHERE id=1')).bytes,cap:Number(env.CAPACITY_BYTES||8000000000)};
+    return {jobs:list.map(asJob),now:Date.now(),used:(await first('SELECT bytes FROM usage_total WHERE id=1')).bytes,cap:CAP};
   }
   check(Number.isSafeInteger(m.job),'请指定作业。');
   if(route.startsWith('archive-'))return archiveAction(route,env,s,m);

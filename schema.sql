@@ -17,12 +17,16 @@ CREATE INDEX IF NOT EXISTS job_entries ON entries(job);
 -- A pending object has no readers. Once detached, it can never be re-attached.
 CREATE TABLE IF NOT EXISTS objects(
   id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL,
-  size INTEGER NOT NULL CHECK(size>0), job INTEGER, code TEXT,
+  size INTEGER NOT NULL CHECK(size>0), job INTEGER, code TEXT, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 9),
   status TEXT NOT NULL CHECK(status IN ('putting','ready','live','trash')), expiry INTEGER
 );
 CREATE INDEX IF NOT EXISTS expiry_cleanup ON objects(expiry) WHERE expiry IS NOT NULL;
 CREATE INDEX IF NOT EXISTS object_owner ON objects(owner,status);
 CREATE INDEX IF NOT EXISTS object_code ON objects(code);
+CREATE TABLE IF NOT EXISTS slots(slot INTEGER PRIMARY KEY, used INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO slots(slot) VALUES(1),(2),(3),(4),(5),(6),(7),(8),(9);
+CREATE TRIGGER IF NOT EXISTS reserve_slot AFTER INSERT ON objects BEGIN UPDATE slots SET used=used+NEW.size+4096 WHERE slot=NEW.slot; END;
+CREATE TRIGGER IF NOT EXISTS release_slot AFTER DELETE ON objects BEGIN UPDATE slots SET used=used-OLD.size-4096 WHERE slot=OLD.slot; END;
 CREATE TABLE IF NOT EXISTS usage_total(id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER NOT NULL CHECK(bytes>=0));
 INSERT OR IGNORE INTO usage_total VALUES(1,0);
 CREATE TRIGGER IF NOT EXISTS count_object AFTER INSERT ON objects BEGIN
