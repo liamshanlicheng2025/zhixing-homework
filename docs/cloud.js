@@ -1,24 +1,59 @@
 'use strict';
-// Stream one file at a time to R2 through the Worker. Publish the complete list atomically.
+async function recoverPart(route,meta,identity){
+  for(let attempt=0;;attempt++){
+    if(session!==identity)throw Error('会话已结束。');
+    try{return await api(route,meta)}
+    catch(e){
+      if(attempt>=2||(e.status&&e.status<500))throw e;
+      await new Promise(resolve=>setTimeout(resolve,650*(attempt+1)));
+    }
+  }
+}
+async function encodeSlice(blob){
+  const bytes=new Uint8Array(await blob.arrayBuffer());
+  if(bytes.toBase64)return bytes.toBase64();
+  let text='';
+  for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return btoa(text);
+}
+async function readCloudFile(meta,identity){
+  const read=part=>recoverPart('file',{...meta,part},identity);
+  const first=await read(0),parts=[first];
+  for(let i=1;i<first.count;i+=4){
+    const batch=await Promise.all(Array.from({length:Math.min(4,first.count-i)},(_,j)=>read(i+j)));
+    parts.push(...batch);
+  }
+  const data=parts.map(({data})=>Uint8Array.fromBase64?Uint8Array.fromBase64(data):Uint8Array.from(atob(data),c=>c.charCodeAt(0)));
+  const blob=new Blob(data,{type:first.type});
+  if(blob.size!==first.size)throw Error('文件传输不完整，请重试。');
+  return new Response(blob,{headers:{'Content-Type':first.type}});
+}
 async function cloudCommit(route,meta,files,identity){
   const uploads=[];
   try{
     for(const [i,file] of files.entries()){
       if(session!==identity)throw Error('会话已结束。');
-      const headers={'X-File-Name':encodeURIComponent(file.name),'X-Job':String(meta.job||0),
-        'X-Practice':'1','Authorization':'Bearer '+identity.auth,'Content-Type':'application/octet-stream'};
+      const {id,partSize}=await api('begin',{name:file.name,size:file.size,job:meta.job||0});
+      uploads.push(id);
       const button=main.querySelector('#publish [type=submit],[data-action="submit"]');
-      if(button)button.textContent='上传中 '+(i+1)+' / '+files.length;
-      const res=await fetch(window.PRACTICE_API+'/api/upload',{method:'POST',headers,body:file});
-      const body=await res.json().catch(()=>({error:'上传失败，请稍后重试。'}));
-      if(!res.ok||!body.id)throw Object.assign(Error(body.error),{status:res.status});
-      uploads.push(body.id);
+      const count=Math.ceil(file.size/partSize);
+      let completed=0;
+      async function send(part){
+        const data=await encodeSlice(file.slice(part*partSize,(part+1)*partSize));
+        await recoverPart('part',{id,part,data},identity);
+        if(button)button.textContent='上传中 '+(i+1)+' / '+files.length+' · '+Math.round(100*(++completed)/count)+'%';
+      }
+      for(let p=0;p<count;p+=3){
+        const results=await Promise.allSettled(Array.from({length:Math.min(3,count-p)},(_,j)=>send(p+j)));
+        const rejected=results.find(r=>r.status==='rejected');
+        if(rejected)throw rejected.reason;
+      }
+      await recoverPart('finish',{id},identity);
     }
     if(session!==identity)throw Error('会话已结束。');
     return await api(route,{...meta,uploads});
   }catch(err){
     if(uploads.length&&session===identity)await api('discard',{ids:uploads}).catch(()=>{});
-    if(err instanceof TypeError)throw Error('上传连接中断，请刷新确认提交状态。');
     throw err;
   }
 }

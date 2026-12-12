@@ -51,6 +51,7 @@ function help(){
 }
 async function api(route,meta={},files=null,binary=false){
   const started=session;
+  if(binary&&route==="file"&&window.PRACTICE_CLOUD)return readCloudFile(meta,started);
   if(files&&window.PRACTICE_CLOUD)return cloudCommit(route,meta,files,started);
   const headers={'X-Practice':'1'};
   if(session)headers.Authorization='Bearer '+session.auth;
