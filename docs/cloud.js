@@ -35,7 +35,7 @@ async function cloudCommit(route,meta,files,identity){
       if(session!==identity)throw Error('会话已结束。');
       const {id,partSize}=await api('begin',{name:file.name,size:file.size,job:meta.job||0});
       uploads.push(id);
-      const button=main.querySelector('#publish [type=submit],[data-action="submit"]');
+      const button=main.querySelector(route==='probe'?'[data-action="probe"]':'#publish [type=submit],[data-action="submit"]');
       const count=Math.ceil(file.size/partSize);
       let completed=0;
       async function send(part){
@@ -51,6 +51,15 @@ async function cloudCommit(route,meta,files,identity){
       await recoverPart('finish',{id},identity);
     }
     if(session!==identity)throw Error('会话已结束。');
+    if(route==='probe'){
+      const btn=main.querySelector('[data-action="probe"]');
+      if(btn)btn.textContent='正在回读并核对…';
+      const result=await readCloudFile({id:uploads[0],probe:true},identity);
+      const actual=new Uint8Array(await result.arrayBuffer()),input=new Uint8Array(await files[0].arrayBuffer());
+      if(actual.length!==input.length||actual.some((x,i)=>x!==input[i]))throw Error('回读结果不一致，请稍后再试。');
+      await api('discard',{ids:uploads});
+      return true;
+    }
     return await api(route,{...meta,uploads});
   }catch(err){
     if(uploads.length&&session===identity)await api('discard',{ids:uploads}).catch(()=>{});

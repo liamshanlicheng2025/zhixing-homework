@@ -337,6 +337,14 @@ document.addEventListener('click',e=>{
         const boxes=[...(a==='class'?btn.closest('details'):main).querySelectorAll('.choose')];
         const value=!boxes.every(b=>b.checked);boxes.forEach(b=>b.checked=value);syncChecks();break;
       }
+      case 'probe':{
+        if(!session?.admin||!await confirmAction('检测文件传输','将自动生成 10 MB 测试数据，上传后下载比对并清理。约使用 27 MB 流量，不会发布作业。','开始检测'))break;
+        const sample=new Uint8Array(10000000);
+        for(let i=0;i<sample.length;i+=65536)crypto.getRandomValues(sample.subarray(i,i+65536));
+        await cloudCommit('probe',{},[new File([sample],'传输检测.txt')],session);
+        show('文件传输正常','<p>10 MB 测试文件已上传，下载后逐字节比对一致。已请求清理测试文件。</p>');
+        break;
+      }
       case 'archive':await makeArchive(jobById());break;
       case 'archiveVerify':chooseArchive(jobById());break;
       case 'archiveClear':askClear(jobById());break;
