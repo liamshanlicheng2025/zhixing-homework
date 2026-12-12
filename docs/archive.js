@@ -13,7 +13,7 @@ function capacityHTML(){
   return `<section class="capacity${urgent?' alert':''}"><div class="row spread wrap">
     <strong>云端空间　${gb(used)} / ${gb(cap)}</strong><span>剩余 ${gb(free)}</span>${B('probe','检测文件传输','line')}
     </div><progress aria-label="空间已用 ${percentage}%" max="100" value="${percentage}"></progress>
-    <div class="note">按 700 人、人均 3 MB 估算，一次 2.10 GB，20 次共 42 GB。每人合计最多 10 MB。请在每次截止后下载并核验归档，再清理云端文件，为下次作业腾出空间。</div>
+    <div class="note">请在每次截止后下载并核验归档，再清理云端文件，为下次作业腾出空间。</div>
     ${message?'<p role="alert">'+message+'</p>':''}</section>`;
 }
 function archiveCard(j){
