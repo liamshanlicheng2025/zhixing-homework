@@ -24,6 +24,8 @@ test('Cloud · 实际网页上传逻辑与 Worker 接口联调，失败时清除
   vm.runInContext(script+'\n'+app.slice(app.indexOf('async function api('),app.indexOf('function reset()')),context);
   const teacher={auth:await admin()},person={auth:await student()};
   context.session=teacher;
+  assert.ok(await context.cloudCommit('probe',{},[new File([Buffer.alloc(10000000)],'传输检测.txt')],teacher));
+  await drain();assert.equal(store.size,0);
   const {id:job}=await context.api('publish',{title:'实验',start:Date.now()-1000,end:Date.now()+60000,body:'作业说明'},[new File(['tip'],'任务书.pdf')]);
   context.session=person;
   const first=await context.api('submit',{job,version:null},[new File(['abc'],'习作.docx'),new File(['xyz'],'配图.png')]);

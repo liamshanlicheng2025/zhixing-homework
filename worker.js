@@ -243,7 +243,9 @@ async function archiveAction(route,env,s,m){
 async function file(env,s,m,headers){
   const {first}=sql(env);
   check(isID(m.id),'无效文件。');
-  const f=await first("SELECT id,job,code,name,size,slot FROM objects WHERE id=? AND status='live'",m.id);
+  const f=s.admin&&m.probe===true
+    ?await first("SELECT id,name,size,slot FROM objects WHERE id=? AND status='ready' AND owner=? AND job IS NULL AND expiry>?",m.id,s.id,Date.now())
+    :await first("SELECT id,job,code,name,size,slot FROM objects WHERE id=? AND status='live'",m.id);
   check(f,'文件已被替换或不存在。',404);
   if(!s.admin){
     const j=await first('SELECT id,start FROM jobs WHERE id=? AND closed IS NULL AND start<=? AND end>?',f.job,Date.now(),Date.now());
