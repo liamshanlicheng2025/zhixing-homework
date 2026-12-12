@@ -42,6 +42,9 @@ test('Cloud · 实际网页上传逻辑与 Worker 接口联调，失败时清除
   context.session=person;
   const meta={job,version:first.version};
   await assert.rejects(context.api('submit',meta,[new File([bytes,'a'],'过大.pdf')]));
+  db.exec('UPDATE slots SET used=335000000');
+  assert.equal((await request('begin',{name:'空间测试.pdf',job,size:3000000},person.auth)).status,507);
+  db.exec('UPDATE slots SET used=coalesce((SELECT sum(size+4096) FROM objects o WHERE o.slot=slots.slot),0)');
   const begin=await ok('begin',{name:'测试.pdf',job,size:500000},person.auth);
   assert.equal((await request('finish',{id:begin.id},person.auth)).status,409);
   await ok('discard',{ids:[begin.id]},person.auth);

@@ -78,9 +78,9 @@ async function receive(m,env,s){
   const job=s.admin?null:m.job;
   if(!s.admin)check(Number.isSafeInteger(job)&&await first('SELECT id FROM jobs WHERE id=? AND closed IS NULL AND start<=? AND end>?',job,Date.now(),Date.now()),'作业已截止或已更新。',409);
   const id=random();
-  const added=await run("INSERT INTO objects(id,owner,name,size,job,status,expiry,slot) SELECT ?,?,?,?,?,'putting',?,slot FROM slots WHERE used+?+4096<=337000000 AND (SELECT bytes FROM usage_total WHERE id=1)+?<=? AND (SELECT coalesce(sum(size),0) FROM objects WHERE owner=? AND status IN ('ready','putting'))+?<=? AND (SELECT count(*) FROM objects WHERE owner=? AND status IN ('ready','putting'))<20 ORDER BY used, slot LIMIT 1",
+  const added=await first("INSERT INTO objects(id,owner,name,size,job,status,expiry,slot) SELECT ?,?,?,?,?,'putting',?,slot FROM slots WHERE used+?+4096<=337000000 AND (SELECT bytes FROM usage_total WHERE id=1)+?<=? AND (SELECT coalesce(sum(size),0) FROM objects WHERE owner=? AND status IN ('ready','putting'))+?<=? AND (SELECT count(*) FROM objects WHERE owner=? AND status IN ('ready','putting'))<20 ORDER BY used, slot LIMIT 1 RETURNING id",
     id,s.id,name,size,job,Date.now()+delay,size,size,CAP,s.id,size,s.admin?80*MB:STUDENT_MAX,s.id);
-  check(added.meta.changes===1,'剩余空间或暂存额度不足，请稍后再试或联系教师。',507);
+  check(added?.id===id,'剩余空间或暂存额度不足，请稍后再试或联系教师。',507);
   return {id,partSize:PART};
 }
 async function uploadPart(env,s,m,finish){
